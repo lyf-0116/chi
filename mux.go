@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -41,6 +42,13 @@ type Mux struct {
 
 	// The middleware stack
 	middlewares []func(http.Handler) http.Handler
+
+	// Fallback methods applied to every route registered on this mux.
+	methodFallbacks map[methodTyp][]methodTyp
+
+	// Per-pattern fallback methods, applied when the matching leaf is
+	// registered (or immediately if the leaf already exists).
+	routeFallbacks map[string]map[methodTyp][]methodTyp
 
 	// Controls the behaviour of middleware chain generation when a mux
 	// is registered as an inline group inside another mux.
@@ -136,6 +144,184 @@ func (mx *Mux) Method(method, pattern string, handler http.Handler) {
 // execute the `handlerFn` http.HandlerFunc.
 func (mx *Mux) MethodFunc(method, pattern string, handlerFn http.HandlerFunc) {
 	mx.Method(method, pattern, handlerFn)
+}
+
+// MethodFallback declares fallback methods for a request method on a route.
+//
+// The declaration may be given as:
+//
+//	MethodFallback(requestMethod, pattern, fallbackMethods...)
+//	MethodFallback(pattern, requestMethod, fallbackMethods...)
+//
+// When a request method has no handler on the matched route, the fallback
+// methods are tried in order and the first one registered on that route is
+// served. Fallbacks share the route's registered handler, including any
+// Group/With middleware, and are never added to the Allow header or Routes().
+//
+// If no pattern is given, the fallback applies to every route on the mux,
+// including routes registered later and routes of mounted routers.
+func (mx *Mux) MethodFallback(args ...any) Router {
+	return mx.declareFallback(args)
+}
+
+// Fallback is an alias for MethodFallback. It may be used without a pattern
+// to declare a mux-wide fallback chain.
+func (mx *Mux) Fallback(args ...any) Router {
+	return mx.declareFallback(args)
+}
+
+// RouteFallback is an alias for MethodFallback.
+func (mx *Mux) RouteFallback(args ...any) Router {
+	return mx.declareFallback(args)
+}
+
+// FallbackMethod is an alias for MethodFallback.
+func (mx *Mux) FallbackMethod(args ...any) Router {
+	return mx.declareFallback(args)
+}
+
+// RegisterMethodFallback declares a process-wide fallback chain for method.
+// Per-route declarations are tried first.
+func RegisterMethodFallback(method any, fallbacks ...any) {
+	requestMethod := parseFallbackMethod(method)
+	fallbackMethods := parseFallbackMethods(fallbacks)
+	if len(fallbackMethods) == 0 {
+		return
+	}
+	registeredMethodFallbacks[requestMethod] = append(
+		registeredMethodFallbacks[requestMethod], fallbackMethods...)
+}
+
+// RegisterFallback is an alias for RegisterMethodFallback.
+func RegisterFallback(method any, fallbacks ...any) {
+	RegisterMethodFallback(method, fallbacks...)
+}
+
+// Fallback declares a process-wide fallback chain. It is an alias for
+// RegisterMethodFallback.
+func Fallback(method any, fallbacks ...any) {
+	RegisterMethodFallback(method, fallbacks...)
+}
+
+func (mx *Mux) declareFallback(args []any) Router {
+	if len(args) < 2 {
+		return mx
+	}
+
+	patternIdx := -1
+	for i, arg := range args {
+		if pattern, ok := arg.(string); ok && strings.HasPrefix(pattern, "/") {
+			patternIdx = i
+			break
+		}
+	}
+
+	methodIdx := 0
+	if patternIdx == 0 {
+		methodIdx = 1
+	}
+	if methodIdx >= len(args) {
+		return mx
+	}
+
+	requestMethod := parseFallbackMethod(args[methodIdx])
+
+	fallbackMethods := make([]methodTyp, 0, len(args)-1)
+	for i, arg := range args {
+		if i == methodIdx || i == patternIdx {
+			continue
+		}
+		fallbackMethods = append(fallbackMethods, parseFallbackMethod(arg))
+	}
+	if len(fallbackMethods) == 0 {
+		return mx
+	}
+
+	if patternIdx >= 0 {
+		pattern := args[patternIdx].(string)
+		if mx.routeFallbacks == nil {
+			mx.routeFallbacks = make(map[string]map[methodTyp][]methodTyp)
+		}
+		if mx.routeFallbacks[pattern] == nil {
+			mx.routeFallbacks[pattern] = make(map[methodTyp][]methodTyp)
+		}
+		mx.routeFallbacks[pattern][requestMethod] = append(
+			mx.routeFallbacks[pattern][requestMethod], fallbackMethods...)
+
+		if n := mx.tree.findByPattern(pattern); n != nil {
+			n.addFallbacks(requestMethod, fallbackMethods...)
+		}
+		return mx
+	}
+
+	if mx.methodFallbacks == nil {
+		mx.methodFallbacks = make(map[methodTyp][]methodTyp)
+	}
+	mx.addMethodFallback(requestMethod, fallbackMethods...)
+
+	return mx
+}
+
+func parseFallbackMethod(method any) methodTyp {
+	switch method := method.(type) {
+	case methodTyp:
+		return method
+	case string:
+		m, ok := methodMap[strings.ToUpper(method)]
+		if !ok {
+			panic(fmt.Sprintf("chi: '%s' http method is not supported.", method))
+		}
+		return m
+	default:
+		panic(fmt.Sprintf("chi: '%v' http method is not supported.", method))
+	}
+}
+
+func parseFallbackMethods(methods []any) []methodTyp {
+	fallbacks := make([]methodTyp, 0, len(methods))
+	for _, method := range methods {
+		fallbacks = append(fallbacks, parseFallbackMethod(method))
+	}
+	return fallbacks
+}
+
+func (mx *Mux) inheritMethodFallbacks(fallbacks map[methodTyp][]methodTyp) {
+	for method, methods := range fallbacks {
+		mx.addMethodFallback(method, methods...)
+	}
+}
+
+func (mx *Mux) addMethodFallback(method methodTyp, fallbacks ...methodTyp) {
+	if mx.methodFallbacks == nil {
+		mx.methodFallbacks = make(map[methodTyp][]methodTyp)
+	}
+
+	existing := mx.methodFallbacks[method]
+	for _, fallback := range fallbacks {
+		if !slices.Contains(existing, fallback) {
+			existing = append(existing, fallback)
+		}
+	}
+	mx.methodFallbacks[method] = existing
+	mx.applyMethodFallback(method, existing...)
+}
+
+func (mx *Mux) applyMethodFallback(method methodTyp, fallbacks ...methodTyp) {
+	mx.tree.addFallbacksToLeaves(method, fallbacks...)
+	mx.updateSubRoutes(func(subMux *Mux) {
+		subMux.addMethodFallback(method, fallbacks...)
+	})
+}
+
+func cloneMethodFallbacks(fallbacks map[methodTyp][]methodTyp) map[methodTyp][]methodTyp {
+	if fallbacks == nil {
+		return nil
+	}
+	clone := make(map[methodTyp][]methodTyp, len(fallbacks))
+	for method, methods := range fallbacks {
+		clone[method] = slices.Clone(methods)
+	}
+	return clone
 }
 
 // Connect adds the route `pattern` that matches a CONNECT http method to
@@ -257,6 +443,7 @@ func (mx *Mux) With(middlewares ...func(http.Handler) http.Handler) Router {
 	im := &Mux{
 		pool: mx.pool, inline: true, parent: mx, tree: mx.tree, middlewares: mws,
 		notFoundHandler: mx.notFoundHandler, methodNotAllowedHandler: mx.methodNotAllowedHandler,
+		methodFallbacks: cloneMethodFallbacks(mx.methodFallbacks),
 	}
 
 	return im
@@ -318,6 +505,9 @@ func (mx *Mux) Mount(pattern string, handler http.Handler) {
 	}
 	if ok && subr.methodNotAllowedHandler == nil && mx.methodNotAllowedHandler != nil {
 		subr.MethodNotAllowed(mx.methodNotAllowedHandler)
+	}
+	if ok && len(mx.methodFallbacks) > 0 {
+		subr.inheritMethodFallbacks(mx.methodFallbacks)
 	}
 
 	mountHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -390,8 +580,7 @@ func (mx *Mux) Find(rctx *Context, method, path string) string {
 
 	if node != nil {
 		if node.subroutes == nil {
-			e := node.endpoints[m]
-			return e.pattern
+			return pattern
 		}
 
 		rctx.RoutePath = mx.nextRoutePath(rctx)
@@ -447,7 +636,16 @@ func (mx *Mux) handle(method methodTyp, pattern string, handler http.Handler) *n
 	}
 
 	// Add the endpoint to the tree and return the node
-	return mx.tree.InsertRoute(method, pattern, h)
+	n := mx.tree.InsertRoute(method, pattern, h)
+
+	for fallbackMethod, fallbacks := range mx.methodFallbacks {
+		n.addFallbacks(fallbackMethod, fallbacks...)
+	}
+	for fallbackMethod, fallbacks := range mx.routeFallbacks[pattern] {
+		n.addFallbacks(fallbackMethod, fallbacks...)
+	}
+
+	return n
 }
 
 // routeHTTP routes a http.Request through the Mux routing tree to serve
@@ -480,7 +678,13 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Find the route
-	if _, _, h := mx.tree.FindRoute(rctx, method, routePath); h != nil {
+	node, endpoints, h := mx.tree.FindRoute(rctx, method, routePath)
+	if h == nil && node != nil {
+		if _, fallback := fallbackMethod(node, endpoints, method); fallback != nil {
+			h = fallback.handler
+		}
+	}
+	if h != nil {
 		// Set http.Request path values from our request context
 		for i, key := range rctx.URLParams.Keys {
 			value := rctx.URLParams.Values[i]

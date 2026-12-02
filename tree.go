@@ -65,6 +65,10 @@ var reverseMethodMap = map[methodTyp]string{
 	mTRACE:   http.MethodTrace,
 }
 
+// registeredMethodFallbacks are process-wide fallback chains declared with
+// RegisterMethodFallback. They are consulted after per-route declarations.
+var registeredMethodFallbacks = map[methodTyp][]methodTyp{}
+
 // RegisterMethod adds support for custom HTTP method handlers, available
 // via Router#Method and Router#MethodFunc
 func RegisterMethod(method string) {
@@ -97,6 +101,11 @@ const (
 type node struct {
 	// subroutes on the leaf node
 	subroutes Routes
+
+	// fallbacks is an ordered list of alternate methods to try when a
+	// request method has no endpoint on this leaf. It is route metadata,
+	// not an endpoint, so it never appears in Allow or Routes().
+	fallbacks map[methodTyp][]methodTyp
 
 	// regexp matcher for regexp nodes
 	rex *regexp.Regexp
@@ -134,6 +143,70 @@ type endpoint struct {
 
 	// parameter keys recorded on handler nodes
 	paramKeys []string
+}
+
+// fallbackMethod returns the first fallback method for method that has a
+// registered handler on this leaf. Fallbacks are matched in the order they
+// were declared, and only one level is followed to avoid cycles.
+func (n *node) fallbackMethod(method methodTyp) (methodTyp, *endpoint) {
+	return fallbackMethod(n, n.endpoints, method)
+}
+
+func fallbackMethod(n *node, endpoints endpoints, method methodTyp) (methodTyp, *endpoint) {
+	for _, fallback := range n.fallbacks[method] {
+		if endpoint := endpoints[fallback]; endpoint != nil && endpoint.handler != nil {
+			return fallback, endpoint
+		}
+	}
+
+	for _, fallback := range registeredMethodFallbacks[method] {
+		if endpoint := endpoints[fallback]; endpoint != nil && endpoint.handler != nil {
+			return fallback, endpoint
+		}
+	}
+
+	return 0, nil
+}
+
+func (n *node) addFallbacks(method methodTyp, fallbacks ...methodTyp) {
+	if n.fallbacks == nil {
+		n.fallbacks = make(map[methodTyp][]methodTyp)
+	}
+
+	existing := n.fallbacks[method]
+	for _, fallback := range fallbacks {
+		if !slices.Contains(existing, fallback) {
+			existing = append(existing, fallback)
+		}
+	}
+	n.fallbacks[method] = existing
+}
+
+func (n *node) addFallbacksToLeaves(method methodTyp, fallbacks ...methodTyp) {
+	if n.endpoints != nil {
+		n.addFallbacks(method, fallbacks...)
+	}
+	for _, nodes := range n.children {
+		for _, child := range nodes {
+			child.addFallbacksToLeaves(method, fallbacks...)
+		}
+	}
+}
+
+func (n *node) findByPattern(pattern string) *node {
+	for _, endpoint := range n.endpoints {
+		if endpoint.pattern == pattern {
+			return n
+		}
+	}
+	for _, nodes := range n.children {
+		for _, child := range nodes {
+			if found := child.findByPattern(pattern); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
 }
 
 func (s endpoints) Value(method methodTyp) *endpoint {
@@ -385,24 +458,53 @@ func (n *node) FindRoute(rctx *Context, method methodTyp, path string) (*node, e
 	rctx.routePattern = ""
 	rctx.routeParams.Keys = rctx.routeParams.Keys[:0]
 	rctx.routeParams.Values = rctx.routeParams.Values[:0]
+	rctx.methodsAllowed = rctx.methodsAllowed[:0]
+	rctx.methodNotAllowed = false
+	rctx.methodNotAllowedNode = nil
+	rctx.methodNotAllowedParams.Keys = rctx.methodNotAllowedParams.Keys[:0]
+	rctx.methodNotAllowedParams.Values = rctx.methodNotAllowedParams.Values[:0]
 
 	// Find the routing handlers for the path
 	rn := n.findRoute(rctx, method, path)
 	if rn == nil {
-		return nil, nil, nil
+		rn = rctx.methodNotAllowedNode
+		if rn == nil {
+			return nil, nil, nil
+		}
+		rctx.routeParams.Keys = append(rctx.routeParams.Keys[:0], rctx.methodNotAllowedParams.Keys...)
+		rctx.routeParams.Values = append(rctx.routeParams.Values[:0], rctx.methodNotAllowedParams.Values...)
 	}
 
-	// Record the routing params in the request lifecycle
-	rctx.URLParams.Keys = append(rctx.URLParams.Keys, rctx.routeParams.Keys...)
-	rctx.URLParams.Values = append(rctx.URLParams.Values, rctx.routeParams.Values...)
-
-	// Record the routing pattern in the request lifecycle
-	if rn.endpoints[method].pattern != "" {
-		rctx.routePattern = rn.endpoints[method].pattern
-		rctx.RoutePatterns = append(rctx.RoutePatterns, rctx.routePattern)
+	matchedEndpoint := rn.endpoints[method]
+	fallbackUsed := false
+	if matchedEndpoint == nil || matchedEndpoint.handler == nil {
+		matchedEndpoint = nil
+		if _, endpoint := rn.fallbackMethod(method); endpoint != nil {
+			matchedEndpoint = endpoint
+			fallbackUsed = true
+		}
 	}
 
-	return rn, rn.endpoints, rn.endpoints[method].handler
+	if matchedEndpoint != nil {
+		if fallbackUsed {
+			rctx.routeParams.Keys = append(rctx.routeParams.Keys, matchedEndpoint.paramKeys...)
+		}
+
+		// Record the routing params in the request lifecycle.
+		rctx.URLParams.Keys = append(rctx.URLParams.Keys, rctx.routeParams.Keys...)
+		rctx.URLParams.Values = append(rctx.URLParams.Values, rctx.routeParams.Values...)
+
+		// Record the routing pattern in the request lifecycle.
+		if matchedEndpoint.pattern != "" {
+			rctx.routePattern = matchedEndpoint.pattern
+			rctx.RoutePatterns = append(rctx.RoutePatterns, rctx.routePattern)
+		}
+	}
+
+	if matchedEndpoint == nil {
+		return rn, rn.endpoints, nil
+	}
+	return rn, rn.endpoints, matchedEndpoint.handler
 }
 
 // Recursive edge traversal by checking all nodeTyp groups along the way.
@@ -475,18 +577,7 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
 							return xn
 						}
 
-						for endpoints := range xn.endpoints {
-							if endpoints == mALL || endpoints == mSTUB {
-								continue
-							}
-							if !slices.Contains(rctx.methodsAllowed, endpoints) {
-								rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
-							}
-						}
-
-						// flag that the routing context found a route, but not a corresponding
-						// supported method
-						rctx.methodNotAllowed = true
+						recordMethodNotAllowed(rctx, xn)
 					}
 				}
 
@@ -523,18 +614,7 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
 					return xn
 				}
 
-				for endpoints := range xn.endpoints {
-					if endpoints == mALL || endpoints == mSTUB {
-						continue
-					}
-					if !slices.Contains(rctx.methodsAllowed, endpoints) {
-						rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
-					}
-				}
-
-				// flag that the routing context found a route, but not a corresponding
-				// supported method
-				rctx.methodNotAllowed = true
+				recordMethodNotAllowed(rctx, xn)
 			}
 		}
 
@@ -554,6 +634,28 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
 	}
 
 	return nil
+}
+
+// recordMethodNotAllowed notes that a leaf matched the path but had no
+// handler for the requested method. The first such leaf is kept so a
+// fallback can be resolved after the remaining branches have been searched.
+func recordMethodNotAllowed(rctx *Context, n *node) {
+	for method := range n.endpoints {
+		if method == mALL || method == mSTUB {
+			continue
+		}
+		if !slices.Contains(rctx.methodsAllowed, method) {
+			rctx.methodsAllowed = append(rctx.methodsAllowed, method)
+		}
+	}
+
+	rctx.methodNotAllowed = true
+
+	if rctx.methodNotAllowedNode == nil {
+		rctx.methodNotAllowedNode = n
+		rctx.methodNotAllowedParams.Keys = append(rctx.methodNotAllowedParams.Keys[:0], rctx.routeParams.Keys...)
+		rctx.methodNotAllowedParams.Values = append(rctx.methodNotAllowedParams.Values[:0], rctx.routeParams.Values...)
+	}
 }
 
 func (n *node) findEdge(ntyp nodeTyp, label byte) *node {

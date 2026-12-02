@@ -95,6 +95,19 @@ type Router interface {
 	Method(method, pattern string, h http.Handler)
 	MethodFunc(method, pattern string, h http.HandlerFunc)
 
+	// MethodFallback declares ordered fallback methods for a request method.
+	// With no pattern it applies to every route on the router.
+	MethodFallback(args ...any) Router
+
+	// Fallback is an alias for MethodFallback.
+	Fallback(args ...any) Router
+
+	// RouteFallback is an alias for MethodFallback.
+	RouteFallback(args ...any) Router
+
+	// FallbackMethod is an alias for MethodFallback.
+	FallbackMethod(args ...any) Router
+
 	// HTTP-method routing along `pattern`
 	Connect(pattern string, h http.HandlerFunc)
 	Delete(pattern string, h http.HandlerFunc)

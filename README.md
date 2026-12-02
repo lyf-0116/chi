@@ -212,6 +212,13 @@ type Router interface {
 	Method(method, pattern string, h http.Handler)
 	MethodFunc(method, pattern string, h http.HandlerFunc)
 
+	// MethodFallback declares ordered fallback methods for a request method.
+	// With no pattern it applies to every route on the router.
+	MethodFallback(args ...any) Router
+
+	// Fallback is an alias for MethodFallback.
+	Fallback(args ...any) Router
+
 	// HTTP-method routing along `pattern`
 	Connect(pattern string, h http.HandlerFunc)
 	Delete(pattern string, h http.HandlerFunc)
@@ -253,6 +260,17 @@ Each routing method accepts a URL `pattern` and chain of `handlers`. The URL pat
 supports named params (ie. `/users/{userID}`) and wildcards (ie. `/admin/*`). URL parameters
 can be fetched at runtime by calling `chi.URLParam(r, "userID")` for named parameters
 and `chi.URLParam(r, "*")` for a wildcard parameter.
+
+When a path matches but the request method is not registered, a route may declare
+ordered fallback methods. The first fallback registered on that route is served,
+using the same handler and middleware chain. Fallbacks are not advertised in the
+`Allow` header and do not create additional routes. Omit the pattern to apply the
+chain to every route on the router, including mounted routers.
+
+```go
+r.Get("/articles/{id}", getArticle)
+r.MethodFallback("HEAD", "/articles/{id}", "GET")
+```
 
 
 ### Middleware handlers

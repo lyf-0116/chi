@@ -76,6 +76,11 @@ type Context struct {
 
 	methodsAllowed   []methodTyp // allowed methods in case of a 405
 	methodNotAllowed bool
+
+	// The first leaf that matched the path but not the method, retained so
+	// a method fallback can be resolved after the tree search completes.
+	methodNotAllowedNode   *node
+	methodNotAllowedParams RouteParams
 }
 
 // Reset a routing context to its initial state.
@@ -92,6 +97,9 @@ func (x *Context) Reset() {
 	x.routeParams.Values = x.routeParams.Values[:0]
 	x.methodNotAllowed = false
 	x.methodsAllowed = x.methodsAllowed[:0]
+	x.methodNotAllowedNode = nil
+	x.methodNotAllowedParams.Keys = x.methodNotAllowedParams.Keys[:0]
+	x.methodNotAllowedParams.Values = x.methodNotAllowedParams.Values[:0]
 	x.parentCtx = nil
 }
 
@@ -115,6 +123,8 @@ func (x *Context) Clone() *Context {
 
 	clone.RoutePatterns = slices.Clone(x.RoutePatterns)
 	clone.methodsAllowed = slices.Clone(x.methodsAllowed)
+	clone.methodNotAllowedParams.Keys = slices.Clone(x.methodNotAllowedParams.Keys)
+	clone.methodNotAllowedParams.Values = slices.Clone(x.methodNotAllowedParams.Values)
 
 	return &clone
 }
