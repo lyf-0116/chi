@@ -364,7 +364,7 @@ with `net/http` can be used with chi's mux.
 | [StripSlashes]         | Strip slashes on routing paths                                          |
 | [Sunset]               | Set the Sunset response header (RFC 8594); see also [Deprecation]       |
 | [Throttle]             | Puts a ceiling on the number of concurrent requests                     |
-| [Timeout]              | Signals to the request context when the timeout deadline is reached     |
+| [Timeout]              | Buffers the response and returns a consistent 504 when the deadline is reached |
 | [URLFormat]            | Parse extension from url and put it on request context                  |
 | [WithValue]            | Short-hand middleware to set a key/value on the request context         |
 ----------------------------------------------------------------------------------------------------
