@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type methodTyp uint
@@ -95,6 +96,10 @@ const (
 )
 
 type node struct {
+	// mu guards the radix tree structure, endpoint values and route metadata
+	// while routes are registered or matched concurrently.
+	mu sync.RWMutex
+
 	// subroutes on the leaf node
 	subroutes Routes
 
@@ -146,6 +151,30 @@ func (s endpoints) Value(method methodTyp) *endpoint {
 }
 
 func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler) *node {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.insertRoute(method, pattern, handler)
+}
+
+// InsertRouteWithSubroutes inserts a route and publishes its mounted child
+// router as part of the same locked tree update.
+func (n *node) InsertRouteWithSubroutes(method methodTyp, pattern string, handler http.Handler, subroutes Routes) *node {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	leaf := n.insertRoute(method, pattern, handler)
+	leaf.subroutes = subroutes
+	return leaf
+}
+
+// nodeSubroutes returns the mounted router attached to target while holding
+// the root tree lock used by all registration and traversal entry points.
+func (n *node) nodeSubroutes(target *node) Routes {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return target.subroutes
+}
+
+func (n *node) insertRoute(method methodTyp, pattern string, handler http.Handler) *node {
 	var parent *node
 	search := pattern
 
@@ -381,6 +410,9 @@ func (n *node) setEndpoint(method methodTyp, handler http.Handler, pattern strin
 }
 
 func (n *node) FindRoute(rctx *Context, method methodTyp, path string) (*node, endpoints, http.Handler) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
 	// Reset the context routing pattern and params
 	rctx.routePattern = ""
 	rctx.routeParams.Keys = rctx.routeParams.Keys[:0]
@@ -591,6 +623,12 @@ func (n *node) isLeaf() bool {
 }
 
 func (n *node) findPattern(pattern string) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.findPatternLocked(pattern)
+}
+
+func (n *node) findPatternLocked(pattern string) bool {
 	nn := n
 	for _, nds := range nn.children {
 		if len(nds) == 0 {
@@ -627,12 +665,18 @@ func (n *node) findPattern(pattern string) bool {
 			return true
 		}
 
-		return n.findPattern(xpattern)
+		return n.findPatternLocked(xpattern)
 	}
 	return false
 }
 
 func (n *node) routes() []Route {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.routesLocked()
+}
+
+func (n *node) routesLocked() []Route {
 	rts := []Route{}
 
 	n.walk(func(eps endpoints, subroutes Routes) bool {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 var _ Router = &Mux{}
@@ -18,10 +19,17 @@ var _ Router = &Mux{}
 // modular and composable HTTP services with a large set of handlers. It's
 // particularly useful for writing large REST API services that break a handler
 // into many smaller parts composed of middlewares and end handlers.
+//
+// Routes may be registered or replaced while a Mux is serving traffic.
+// Registration is serialized with route lookup, so each request observes a
+// complete tree update and an in-flight request keeps the handler chain it
+// selected. Middleware passed to Use must still be configured before the
+// first route; middleware attached with With or Group is captured for each
+// route at registration time.
 type Mux struct {
 	// The computed mux handler made of the chained middleware stack and
 	// the tree router
-	handler http.Handler
+	handler atomic.Value // http.Handler
 
 	// The radix trie router
 	tree *node
@@ -62,7 +70,8 @@ func NewMux() *Mux {
 // reuse routing contexts for each request.
 func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Ensure the mux has some routes defined on the mux
-	if mx.handler == nil {
+	handler := mx.currentHandler()
+	if handler == nil {
 		mx.NotFoundHandler().ServeHTTP(w, r)
 		return
 	}
@@ -70,7 +79,7 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Check if a routing context already exists from a parent router.
 	rctx, _ := r.Context().Value(RouteCtxKey).(*Context)
 	if rctx != nil {
-		mx.handler.ServeHTTP(w, r)
+		handler.ServeHTTP(w, r)
 		return
 	}
 
@@ -87,8 +96,15 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), RouteCtxKey, rctx))
 
 	// Serve the request and once its done, put the request context back in the sync pool
-	mx.handler.ServeHTTP(w, r)
+	handler.ServeHTTP(w, r)
 	mx.pool.Put(rctx)
+}
+
+func (mx *Mux) currentHandler() http.Handler {
+	if value := mx.handler.Load(); value != nil {
+		return value.(http.Handler)
+	}
+	return nil
 }
 
 // Use appends a middleware handler to the Mux middleware stack.
@@ -98,7 +114,7 @@ func (mx *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // change the course of the request execution, or set request-scoped values for
 // the next http.Handler.
 func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
-	if mx.handler != nil {
+	if mx.currentHandler() != nil {
 		panic("chi: all middlewares must be defined before routes on a mux")
 	}
 	mx.middlewares = append(mx.middlewares, middlewares...)
@@ -242,7 +258,7 @@ func (mx *Mux) MethodNotAllowed(handlerFn http.HandlerFunc) {
 func (mx *Mux) With(middlewares ...func(http.Handler) http.Handler) Router {
 	// Similarly as in handle(), we must build the mux handler once additional
 	// middleware registration isn't allowed for this stack, like now.
-	if !mx.inline && mx.handler == nil {
+	if !mx.inline && mx.currentHandler() == nil {
 		mx.updateRouteHandler()
 	}
 
@@ -346,11 +362,7 @@ func (mx *Mux) Mount(pattern string, handler http.Handler) {
 	if subroutes != nil {
 		method |= mSTUB
 	}
-	n := mx.handle(method, pattern+"*", mountHandler)
-
-	if subroutes != nil {
-		n.subroutes = subroutes
-	}
+	mx.handleRoute(method, pattern+"*", mountHandler, subroutes)
 }
 
 // Routes returns a slice of routing information from the tree,
@@ -389,13 +401,13 @@ func (mx *Mux) Find(rctx *Context, method, path string) string {
 	pattern := rctx.routePattern
 
 	if node != nil {
-		if node.subroutes == nil {
-			e := node.endpoints[m]
-			return e.pattern
+		subroutes := mx.tree.nodeSubroutes(node)
+		if subroutes == nil {
+			return pattern
 		}
 
 		rctx.RoutePath = mx.nextRoutePath(rctx)
-		subPattern := node.subroutes.Find(rctx, method, rctx.RoutePath)
+		subPattern := subroutes.Find(rctx, method, rctx.RoutePath)
 		if subPattern == "" {
 			return ""
 		}
@@ -428,25 +440,33 @@ func (mx *Mux) MethodNotAllowedHandler(methodsAllowed ...methodTyp) http.Handler
 // handle registers a http.Handler in the routing tree for a particular http method
 // and routing pattern.
 func (mx *Mux) handle(method methodTyp, pattern string, handler http.Handler) *node {
+	return mx.handleRoute(method, pattern, handler, nil)
+}
+
+func (mx *Mux) handleRoute(method methodTyp, pattern string, handler http.Handler, subroutes Routes) *node {
 	if len(pattern) == 0 || pattern[0] != '/' {
 		panic(fmt.Sprintf("chi: routing pattern must begin with '/' in '%s'", pattern))
 	}
 
 	// Build the computed routing handler for this routing pattern.
-	if !mx.inline && mx.handler == nil {
+	if !mx.inline && mx.currentHandler() == nil {
 		mx.updateRouteHandler()
 	}
 
 	// Build endpoint handler with inline middlewares for the route
 	var h http.Handler
 	if mx.inline {
-		mx.handler = http.HandlerFunc(mx.routeHTTP)
+		mx.handler.Store(http.HandlerFunc(mx.routeHTTP))
 		h = Chain(mx.middlewares...).Handler(handler)
 	} else {
 		h = handler
 	}
 
-	// Add the endpoint to the tree and return the node
+	// Add the endpoint to the tree and return the node. A mounted router is
+	// attached before the locked insertion is published to concurrent reads.
+	if subroutes != nil {
+		return mx.tree.InsertRouteWithSubroutes(method, pattern, h, subroutes)
+	}
 	return mx.tree.InsertRoute(method, pattern, h)
 }
 
@@ -523,7 +543,7 @@ func (mx *Mux) updateSubRoutes(fn func(subMux *Mux)) {
 // point, no other middlewares can be registered on this Mux's stack. But you can still
 // compose additional middlewares via Group()'s or using a chained middleware handler.
 func (mx *Mux) updateRouteHandler() {
-	mx.handler = chain(mx.middlewares, http.HandlerFunc(mx.routeHTTP))
+	mx.handler.Store(chain(mx.middlewares, http.HandlerFunc(mx.routeHTTP)))
 }
 
 // methodNotAllowedHandler is a helper function to respond with a 405,
