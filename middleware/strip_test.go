@@ -327,3 +327,209 @@ func TestRedirectSlashes_PreventBackslashRelativeOpenRedirect(t *testing.T) {
 		})
 	}
 }
+
+func TestRedirectSlashesInSubrouter(t *testing.T) {
+	r := chi.NewRouter()
+
+	r.Route("/api", func(r chi.Router) {
+		r.Use(RedirectSlashes)
+		r.Get("/accounts/{accountID}", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(chi.URLParam(r, "accountID")))
+		})
+	})
+
+	sub := chi.NewRouter()
+	sub.Use(RedirectSlashes)
+	sub.Get("/items", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("items"))
+	})
+	r.Mount("/shop", sub)
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	tests := []struct {
+		path     string
+		location string
+		body     string
+	}{
+		{"/api/accounts/admin/", "/api/accounts/admin", "admin"},
+		{"/api/accounts/admin/?a=1&b=2", "/api/accounts/admin?a=1&b=2", "admin"},
+		{"/shop/items/", "/shop/items", "items"},
+	}
+	for _, tc := range tests {
+		resp, body := testRequestNoRedirect(t, ts, "GET", tc.path, nil)
+		if resp.StatusCode != http.StatusMovedPermanently {
+			t.Fatalf("%s: expected status 301, got %d: %q", tc.path, resp.StatusCode, body)
+		}
+		if loc := resp.Header.Get("Location"); loc != tc.location {
+			t.Fatalf("%s: expected Location %q, got %q", tc.path, tc.location, loc)
+		}
+		if resp, body := testRequest(t, ts, "GET", tc.path, nil); resp.StatusCode != 200 || body != tc.body {
+			t.Fatalf("%s: following the redirect got %d %q, want 200 %q", tc.path, resp.StatusCode, body, tc.body)
+		}
+	}
+}
+
+func TestRedirectSlashesRootAndSubrouterAgree(t *testing.T) {
+	route := func(r chi.Router) {
+		r.Get("/accounts/{accountID}", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(chi.URLParam(r, "accountID")))
+		})
+	}
+
+	rootEntry := chi.NewRouter()
+	rootEntry.Use(RedirectSlashes)
+	rootEntry.Route("/api", route)
+
+	subEntry := chi.NewRouter()
+	subEntry.Route("/api", func(r chi.Router) {
+		r.Use(RedirectSlashes)
+		route(r)
+	})
+
+	for name, router := range map[string]http.Handler{"root": rootEntry, "sub": subEntry} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/accounts/admin/?a=1", nil)
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+
+			resp := rr.Result()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusMovedPermanently {
+				t.Fatalf("expected status 301, got %d", resp.StatusCode)
+			}
+			if loc := resp.Header.Get("Location"); loc != "/api/accounts/admin?a=1" {
+				t.Fatalf("expected Location %q, got %q", "/api/accounts/admin?a=1", loc)
+			}
+			if req.URL.Path != "/api/accounts/admin" {
+				t.Fatalf("request path not canonicalized: URL.Path=%q", req.URL.Path)
+			}
+		})
+	}
+}
+
+func TestStripSlashesInSubrouterUsesCanonicalPath(t *testing.T) {
+	tests := []struct {
+		name     string
+		rootUse  bool
+		path     string
+		uri      string
+		urlPath  string
+		response string
+	}{
+		{"root entry", true, "/api/accounts/admin/", "/api/accounts/admin", "/api/accounts/admin", "admin"},
+		{"root entry with query", true, "/api/accounts/admin/?a=1", "/api/accounts/admin?a=1", "/api/accounts/admin", "admin"},
+		{"subrouter entry", false, "/api/accounts/admin/", "/api/accounts/admin", "/api/accounts/admin", "admin"},
+		{"subrouter entry with query", false, "/api/accounts/admin/?a=1", "/api/accounts/admin?a=1", "/api/accounts/admin", "admin"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := chi.NewRouter()
+			var gotURLPath, gotRequestURI string
+			if tc.rootUse {
+				r.Use(StripSlashes)
+			}
+			r.Route("/api", func(r chi.Router) {
+				if !tc.rootUse {
+					r.Use(StripSlashes)
+				}
+				r.Get("/accounts/{accountID}", func(w http.ResponseWriter, r *http.Request) {
+					gotURLPath = r.URL.Path
+					gotRequestURI = r.RequestURI
+					w.Write([]byte(chi.URLParam(r, "accountID")))
+				})
+			})
+
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rr := httptest.NewRecorder()
+			r.ServeHTTP(rr, req)
+
+			resp := rr.Result()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("expected status 200, got %d", resp.StatusCode)
+			}
+			if body := rr.Body.String(); body != tc.response {
+				t.Fatalf("expected body %q, got %q", tc.response, body)
+			}
+			if gotURLPath != tc.urlPath {
+				t.Fatalf("expected URL.Path %q, got %q", tc.urlPath, gotURLPath)
+			}
+			if gotRequestURI != tc.uri {
+				t.Fatalf("expected RequestURI %q, got %q", tc.uri, gotRequestURI)
+			}
+		})
+	}
+}
+
+func TestStripSlashesWithEscapedSlash(t *testing.T) {
+	r := chi.NewRouter()
+	r.Use(StripSlashes)
+
+	var gotURLPath, gotRequestURI string
+	r.Get("/{name}", func(w http.ResponseWriter, r *http.Request) {
+		gotURLPath = r.URL.Path
+		gotRequestURI = r.RequestURI
+		w.Write([]byte(chi.URLParam(r, "name")))
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/abc%2Fefg/", nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+	if body := rr.Body.String(); body != "abc%2Fefg" {
+		t.Fatalf("expected raw escaped parameter, got %q", body)
+	}
+	if gotURLPath != "/abc/efg" {
+		t.Fatalf("expected decoded URL.Path %q, got %q", "/abc/efg", gotURLPath)
+	}
+	if gotRequestURI != "/abc%2Fefg" {
+		t.Fatalf("expected RequestURI %q, got %q", "/abc%2Fefg", gotRequestURI)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/abc%2F", nil)
+	rr = httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "abc%2F" {
+		t.Fatalf("escaped trailing slash must remain data: status=%d body=%q", rr.Code, rr.Body.String())
+	}
+}
+
+func TestRedirectSlashesPreservesEscapedSlash(t *testing.T) {
+	r := chi.NewRouter()
+	var gotURLPath, gotRequestURI string
+	r.Route("/api", func(r chi.Router) {
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next.ServeHTTP(w, r)
+				gotURLPath = r.URL.Path
+				gotRequestURI = r.RequestURI
+			})
+		})
+		r.Use(RedirectSlashes)
+		r.Get("/{name}", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(chi.URLParam(r, "name")))
+		})
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/abc%2Fefg/", nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	resp := rr.Result()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMovedPermanently {
+		t.Fatalf("expected status 301, got %d", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/api/abc%2Fefg" {
+		t.Fatalf("expected Location %q, got %q", "/api/abc%2Fefg", loc)
+	}
+	if gotURLPath != "/api/abc/efg" || gotRequestURI != "/api/abc%2Fefg" {
+		t.Fatalf("expected canonical request path, got URL.Path=%q RequestURI=%q", gotURLPath, gotRequestURI)
+	}
+}
